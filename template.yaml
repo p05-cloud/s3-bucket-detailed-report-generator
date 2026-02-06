@@ -1,0 +1,358 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  S3 Bucket Detailed Report Generator
+  Generates comprehensive Excel reports of all S3 buckets with size, 
+  storage classes, lifecycle policies, versioning, encryption, and tags.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: "Report Configuration"
+        Parameters:
+          - ReportBucketName
+          - ReportPrefix
+          - CreateReportBucket
+      - Label:
+          default: "Schedule Configuration"
+        Parameters:
+          - ScheduleExpression
+          - EnableSchedule
+      - Label:
+          default: "Notification Configuration"
+        Parameters:
+          - NotificationEmail
+          - EnableNotifications
+      - Label:
+          default: "Lambda Configuration"
+        Parameters:
+          - MemorySize
+          - Timeout
+          - LogLevel
+
+Parameters:
+  # Report Configuration
+  ReportBucketName:
+    Type: String
+    Description: S3 bucket name for storing generated reports
+    AllowedPattern: ^[a-z0-9][a-z0-9.-]*[a-z0-9]$
+    ConstraintDescription: Must be a valid S3 bucket name
+
+  ReportPrefix:
+    Type: String
+    Default: "reports/"
+    Description: S3 prefix (folder) for report files
+
+  CreateReportBucket:
+    Type: String
+    Default: "true"
+    AllowedValues:
+      - "true"
+      - "false"
+    Description: Create the report bucket (set to false if bucket already exists)
+
+  # Schedule Configuration
+  ScheduleExpression:
+    Type: String
+    Default: "cron(0 0 ? * SUN *)"
+    Description: >
+      Schedule expression for report generation.
+      Examples:
+        Daily at midnight UTC: cron(0 0 * * ? *)
+        Weekly on Sunday: cron(0 0 ? * SUN *)
+        Monthly on 1st: cron(0 0 1 * ? *)
+        Every 6 hours: rate(6 hours)
+
+  EnableSchedule:
+    Type: String
+    Default: "true"
+    AllowedValues:
+      - "true"
+      - "false"
+    Description: Enable scheduled execution
+
+  # Notification Configuration
+  NotificationEmail:
+    Type: String
+    Description: Email address for report notifications
+    AllowedPattern: ^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$
+    ConstraintDescription: Must be a valid email address
+
+  EnableNotifications:
+    Type: String
+    Default: "true"
+    AllowedValues:
+      - "true"
+      - "false"
+    Description: Enable email notifications when report is generated
+
+  # Lambda Configuration
+  MemorySize:
+    Type: Number
+    Default: 512
+    AllowedValues:
+      - 256
+      - 512
+      - 1024
+      - 2048
+      - 3072
+    Description: Lambda memory size in MB (512 recommended for most accounts)
+
+  Timeout:
+    Type: Number
+    Default: 300
+    MinValue: 60
+    MaxValue: 900
+    Description: Lambda timeout in seconds (300 recommended, max 900)
+
+  LogLevel:
+    Type: String
+    Default: "INFO"
+    AllowedValues:
+      - "DEBUG"
+      - "INFO"
+      - "WARNING"
+      - "ERROR"
+    Description: Logging verbosity level
+
+Conditions:
+  ShouldCreateBucket: !Equals [!Ref CreateReportBucket, "true"]
+  ShouldEnableSchedule: !Equals [!Ref EnableSchedule, "true"]
+  ShouldEnableNotifications: !Equals [!Ref EnableNotifications, "true"]
+
+Globals:
+  Function:
+    Runtime: python3.11
+    Architectures:
+      - x86_64
+
+Resources:
+  # S3 Bucket for Reports (optional)
+  ReportBucket:
+    Type: AWS::S3::Bucket
+    Condition: ShouldCreateBucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Ref ReportBucketName
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: DeleteOldReports
+            Status: Enabled
+            ExpirationInDays: 90
+            Prefix: !Ref ReportPrefix
+      VersioningConfiguration:
+        Status: Enabled
+      Tags:
+        - Key: Purpose
+          Value: S3BucketReports
+        - Key: ManagedBy
+          Value: CloudFormation
+
+  # SNS Topic for Notifications
+  NotificationTopic:
+    Type: AWS::SNS::Topic
+    Condition: ShouldEnableNotifications
+    Properties:
+      TopicName: !Sub "${AWS::StackName}-notifications"
+      DisplayName: S3 Bucket Report Notifications
+      Tags:
+        - Key: ManagedBy
+          Value: CloudFormation
+
+  # Email Subscription
+  EmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: ShouldEnableNotifications
+    Properties:
+      TopicArn: !Ref NotificationTopic
+      Protocol: email
+      Endpoint: !Ref NotificationEmail
+
+  # Lambda Execution Role
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${AWS::StackName}-lambda-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: S3ReadAllBuckets
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ListAllBuckets
+                Effect: Allow
+                Action:
+                  - s3:ListAllMyBuckets
+                  - s3:GetBucketLocation
+                Resource: "*"
+              - Sid: ReadBucketMetadata
+                Effect: Allow
+                Action:
+                  - s3:GetBucketTagging
+                  - s3:GetBucketVersioning
+                  - s3:GetBucketEncryption
+                  - s3:GetBucketPublicAccessBlock
+                  - s3:GetLifecycleConfiguration
+                  - s3:ListBucket
+                Resource: "arn:aws:s3:::*"
+              - Sid: ListBucketContents
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:GetObjectAttributes
+                Resource: "arn:aws:s3:::*/*"
+        - PolicyName: S3WriteReportBucket
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: WriteReports
+                Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:GetObject
+                Resource: !Sub "arn:aws:s3:::${ReportBucketName}/${ReportPrefix}*"
+        - PolicyName: SNSPublish
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: PublishNotifications
+                Effect: Allow
+                Action:
+                  - sns:Publish
+                Resource: !If
+                  - ShouldEnableNotifications
+                  - !Ref NotificationTopic
+                  - !Sub "arn:aws:sns:${AWS::Region}:${AWS::AccountId}:dummy-topic"
+      Tags:
+        - Key: ManagedBy
+          Value: CloudFormation
+
+  # Lambda Function
+  ReportGeneratorFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-generator"
+      Description: Generates detailed S3 bucket inventory reports
+      CodeUri: src/
+      Handler: lambda_function.lambda_handler
+      MemorySize: !Ref MemorySize
+      Timeout: !Ref Timeout
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Environment:
+        Variables:
+          REPORT_BUCKET: !Ref ReportBucketName
+          REPORT_PREFIX: !Ref ReportPrefix
+          SNS_TOPIC_ARN: !If
+            - ShouldEnableNotifications
+            - !Ref NotificationTopic
+            - ""
+          LOG_LEVEL: !Ref LogLevel
+      Layers:
+        - !Ref PandasLayer
+      Tags:
+        ManagedBy: CloudFormation
+
+  # Pandas Layer (for Excel generation)
+  PandasLayer:
+    Type: AWS::Serverless::LayerVersion
+    Properties:
+      LayerName: !Sub "${AWS::StackName}-pandas-layer"
+      Description: Pandas and openpyxl for Excel report generation
+      ContentUri: layers/pandas/
+      CompatibleRuntimes:
+        - python3.11
+      RetentionPolicy: Delete
+    Metadata:
+      BuildMethod: python3.11
+
+  # EventBridge Schedule Rule
+  ScheduleRule:
+    Type: AWS::Events::Rule
+    Condition: ShouldEnableSchedule
+    Properties:
+      Name: !Sub "${AWS::StackName}-schedule"
+      Description: Scheduled trigger for S3 bucket report generation
+      ScheduleExpression: !Ref ScheduleExpression
+      State: ENABLED
+      Targets:
+        - Id: ReportGeneratorTarget
+          Arn: !GetAtt ReportGeneratorFunction.Arn
+
+  # Permission for EventBridge to invoke Lambda
+  SchedulePermission:
+    Type: AWS::Lambda::Permission
+    Condition: ShouldEnableSchedule
+    Properties:
+      FunctionName: !Ref ReportGeneratorFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt ScheduleRule.Arn
+
+  # CloudWatch Log Group with retention
+  FunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${ReportGeneratorFunction}"
+      RetentionInDays: 30
+
+Outputs:
+  FunctionArn:
+    Description: Lambda function ARN
+    Value: !GetAtt ReportGeneratorFunction.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-FunctionArn"
+
+  FunctionName:
+    Description: Lambda function name
+    Value: !Ref ReportGeneratorFunction
+    Export:
+      Name: !Sub "${AWS::StackName}-FunctionName"
+
+  ReportBucketName:
+    Description: S3 bucket for reports
+    Value: !Ref ReportBucketName
+    Export:
+      Name: !Sub "${AWS::StackName}-ReportBucket"
+
+  ReportLocation:
+    Description: S3 path where reports are stored
+    Value: !Sub "s3://${ReportBucketName}/${ReportPrefix}"
+    Export:
+      Name: !Sub "${AWS::StackName}-ReportLocation"
+
+  SNSTopicArn:
+    Description: SNS topic for notifications
+    Condition: ShouldEnableNotifications
+    Value: !Ref NotificationTopic
+    Export:
+      Name: !Sub "${AWS::StackName}-SNSTopicArn"
+
+  ScheduleExpression:
+    Description: Report generation schedule
+    Condition: ShouldEnableSchedule
+    Value: !Ref ScheduleExpression
+    Export:
+      Name: !Sub "${AWS::StackName}-Schedule"
+
+  InvokeCommand:
+    Description: AWS CLI command to manually invoke the function
+    Value: !Sub "aws lambda invoke --function-name ${ReportGeneratorFunction} --payload '{}' response.json"

@@ -1,0 +1,19 @@
+{
+  "Parameters": {
+    "ReportBucketName": "YOUR-DEV-REPORT-BUCKET",
+    "ReportPrefix": "reports/",
+    "CreateReportBucket": "true",
+    "ScheduleExpression": "cron(0 0 ? * SUN *)",
+    "EnableSchedule": "true",
+    "NotificationEmail": "your-email@example.com",
+    "EnableNotifications": "true",
+    "MemorySize": "512",
+    "Timeout": "300",
+    "LogLevel": "INFO"
+  },
+  "Tags": {
+    "Environment": "dev",
+    "Project": "s3-bucket-reports",
+    "ManagedBy": "SAM"
+  }
+}
